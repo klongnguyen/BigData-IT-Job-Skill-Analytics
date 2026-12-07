@@ -1,13 +1,11 @@
-"""Tests for the Skill Radar pipeline: taxonomy, HN processing, panel, models, backtest protocol."""
+"""Tests for the skill taxonomy and the Spark flow (silver rules, gold SQL features, model protocol)."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from skill_radar import backtest as B
-from skill_radar import models as M
-from skill_radar.panel import Panel, to_panel
-from skill_radar.process import hn_postings as P
+from skill_radar.flow import model as MD
+from skill_radar.flow.silver import thread_month
 from skill_radar.taxonomy import BY_ID, SKILLS, clean_html, extract_skills
 
 
@@ -46,102 +44,77 @@ def test_taxonomy_is_well_formed():
     assert BY_ID["python"]["se_tag"] == "python" and BY_ID["react"]["npm"] == "react"
 
 
-# ------------------------------------------------------------ processing
+# ------------------------------------------------------------ silver
 def test_thread_month_uses_title_not_creation_date():
-    thread = {"title": "Ask HN: Who is hiring? (April 2011)", "created_at_i": 1301529600}   # created 2011-03-31
-    assert P.thread_month(thread) == "2011-04"
-    assert P.thread_month({"title": "Ask HN: Who is hiring?", "created_at_i": 1301529600}) == "2011-03"
-    assert P.quarter_of("2024-11") == "2024Q4" and P.quarter_of("2024-01") == "2024Q1"
+    assert thread_month("Ask HN: Who is hiring? (April 2011)", 1301529600) == "2011-04"     # created 2011-03-31
+    assert thread_month("Ask HN: Who is hiring?", 1301529600) == "2011-03"
 
 
-def test_demand_panel_shares_use_all_postings_as_denominator():
-    postings = pd.DataFrame({"comment_id": [1, 2, 3, 4], "month": ["2024-01"] * 4, "quarter": ["2024Q1"] * 4})
-    post_skills = pd.DataFrame({"comment_id": [1, 2, 3], "skill": ["python", "python", "go"]})
-    panel = P.demand_panel(postings, post_skills, "quarter").set_index("skill")
-    assert panel.loc["python", "posts_with_skill"] == 2 and panel.loc["python", "share"] == 0.5
-    assert panel.loc["go", "share"] == 0.25 and panel.loc["rust", "share"] == 0
-    assert (panel.total_posts == 4).all()
+# ------------------------------------------------------------- model
+def test_direction_label_uses_the_band():
+    assert MD.label_of([1.5, 0.4, -0.2, -1.01]).tolist() == ["Rising", "Stable", "Stable", "Fading"]
 
 
-# ------------------------------------------------------------------ panel
-def synthetic_panel(n_quarters=36, n_skills=12, seed=0, signal=True):
-    rng = np.random.default_rng(seed)
-    periods = pd.period_range("2015Q3", periods=n_quarters, freq="Q").astype(str).tolist()
-    trend = rng.normal(0, 0.002, (n_skills, 1))
-    share = np.clip(0.05 + np.cumsum(rng.normal(0, 0.004, (n_skills, n_quarters)), axis=1) + trend * np.arange(n_quarters), 0.01, 0.9)
-    category = np.arange(n_skills) % 3
-    signals = {"se_share": share * 0.1 * (1 + rng.normal(0, 0.05, share.shape))} if signal else {}
-    return Panel(periods, [f"s{i}" for i in range(n_skills)], category, share, np.full(n_quarters, 1500.0),
-                 share * 1500, signals)
+def test_macro_f1_hand_calculation():
+    obs = np.array(["Rising", "Stable", "Fading", "Stable"])
+    pred = np.array(["Rising", "Rising", "Fading", "Stable"])
+    # Rising p=0.5 r=1 f=2/3, Stable p=1 r=0.5 f=2/3, Fading f=1
+    assert MD.macro_f1(obs, pred) == pytest.approx((2 / 3 + 2 / 3 + 1) / 3)
 
 
-def test_to_panel_rejects_gaps():
-    periods = ["2016Q1", "2016Q2", "2016Q4"]
-    long = pd.DataFrame([{"period": p, "skill": s["id"], "hn_share": 0.1, "hn_posts": 10, "hn_total": 100}
-                         for p in periods for s in SKILLS])
-    with pytest.raises(ValueError, match="gaps"):
-        to_panel(long, start="2016Q1")
+# ------------------------------------------------- spark (skipped without pyspark)
+@pytest.fixture(scope="module")
+def spark():
+    pytest.importorskip("pyspark")
+    import os, sys
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    from pyspark.sql import SparkSession
+    session = SparkSession.builder.master("local[2]").appName("test").config("spark.ui.enabled", "false").getOrCreate()
+    yield session
+    session.stop()
 
 
-# ----------------------------------------------------------------- models
-@pytest.mark.parametrize("name", ["naive_last", "mean4", "ses", "damped", "ridge", "gbm", "ridge+signals", "gbm+signals"])
-def test_no_model_sees_quarters_after_the_origin(name):
-    panel = synthetic_panel()
-    fns = {"naive_last": M.naive_last, "mean4": M.mean4, "ses": M.make_ses(0.4), "damped": M.make_damped(0.5),
-           "ridge": M.make_pooled("ridge", False), "gbm": M.make_pooled("gbm", False),
-           "ridge+signals": M.make_pooled("ridge", True), "gbm+signals": M.make_pooled("gbm", True)}
-    T = 24
-    before = fns[name](M.view_of(panel, T), [1, 2, 3, 4])
-    panel.share[:, T:] = 0.999                                  # corrupt every future quarter
-    panel.total[T:] = 1.0
-    for arr in panel.signals.values():
-        arr[:, T:] = 123.0
-    after = fns[name](M.view_of(panel, T), [1, 2, 3, 4])
-    assert np.allclose(before, after, equal_nan=True)
+def _toy_views(spark, n=14):
+    """One skill with a known share path, its group, and an empty signal table."""
+    periods = [str(p) for p in pd.period_range("2015Q3", periods=n, freq="Q")]
+    share = np.round(0.05 + 0.002 * np.arange(n) + 0.004 * np.sin(np.arange(n)), 6)
+    total = np.full(n, 1000)
+    demand = pd.DataFrame({"period": periods, "skill": "python", "posts": (share * total).round().astype(int), "total": total, "share": share})
+    spark.createDataFrame(demand).createOrReplaceTempView("demand_quarter")
+    spark.createDataFrame(demand.rename(columns={"skill": "category"}).assign(category="language")).createOrReplaceTempView("category_quarter")
+    spark.sql("SELECT period, skill, CAST(NULL AS DOUBLE) AS gh_share, CAST(NULL AS DOUBLE) AS npm_dl, CAST(NULL AS DOUBLE) AS se_share "
+              "FROM demand_quarter").createOrReplaceTempView("signal_quarter")
+    spark.createDataFrame([("python", "Python", "language", "Python", None, "python")],
+                          "skill string, label string, category string, gh string, npm string, se_tag string").createOrReplaceTempView("skill")
+    return share
 
 
-def test_pooled_models_return_nan_when_history_is_too_short():
-    panel = synthetic_panel()
-    assert np.isnan(M.make_pooled("ridge", False)(M.view_of(panel, 6), [1])).all()
+def test_gold_feature_sql_matches_a_hand_calculation(spark):
+    from skill_radar.flow import gold
+    share = _toy_views(spark)
+    sql = gold.SQL["features"].format(min_months=2, start="2015Q3", h=gold.HORIZON, min_t=gold.MIN_HISTORY - 1)
+    f = spark.sql(sql).toPandas()
+    row = f[(f.entity == "python") & (f.t == 9)].iloc[0]
+    assert len(f[f.entity == "python"]) == len(share) - (gold.MIN_HISTORY - 1)       # rows only from t = 7
+    base = share[6:10].mean()
+    assert row.base == pytest.approx(base)
+    assert row.dev_0 == pytest.approx(share[9] - base) and row.dev_2 == pytest.approx(share[7] - base)
+    assert row.slope8 == pytest.approx(np.polyfit(np.arange(8), share[2:10], 1)[0])
+    assert row.target_delta == pytest.approx(share[13] - base)                        # 4 quarters later
+    assert f[(f.entity == "python") & (f.t == 10)].target_delta.isna().all()          # target not observed yet
+    assert row.gh_have == 0 and row.gh_growth == 0                                    # missing signal stays neutral
 
 
-def test_damped_matches_a_known_line():
-    t = np.arange(8)
-    share = np.vstack([0.10 + 0.01 * t, 0.30 - 0.005 * t])
-    view = M.View(share, np.full(8, 1500.0), np.zeros(2, dtype=int), {})
-    got = M.make_damped(1.0)(view, [1, 2])                     # phi=1 -> plain line
-    assert np.allclose(got, [[0.18, 0.19], [0.26, 0.255]])
+def test_model_never_trains_on_targets_after_the_origin(spark):
+    frame = spark.createDataFrame(pd.DataFrame({"t": range(7, 20), "target_delta": [0.1] * 9 + [None] * 4}))
+    for c in (11, 14, 18):
+        seen = MD.training_rows(frame, c).toPandas()
+        assert len(seen) and (seen.t + MD.HORIZON).max() <= c
 
 
-# -------------------------------------------------------------- protocol
-def test_cells_never_let_selection_touch_the_holdout():
-    panel = synthetic_panel(n_quarters=45)
-    panel.periods = pd.period_range("2015Q3", periods=45, freq="Q").astype(str).tolist()
-    selection, holdout, sel_end = B.cells(panel)
-    assert panel.periods[sel_end] == "2022Q4"
-    assert all(T + max(hs) - 1 <= sel_end for T, hs in selection)
-    assert min(T for T, _ in holdout) == sel_end + 1
-    assert all(T + max(hs) - 1 <= len(panel.periods) - 1 for T, hs in holdout)
-
-
-def test_eligibility_ignores_the_holdout():
-    panel = synthetic_panel(n_quarters=45)
-    panel.periods = pd.period_range("2015Q3", periods=45, freq="Q").astype(str).tolist()
-    _, _, sel_end = B.cells(panel)
-    before = B.eligible_mask(panel, sel_end).copy()
-    panel.share[:, sel_end + 1:] = 0.0
-    assert (B.eligible_mask(panel, sel_end) == before).all()
-
-
-def test_label_boundaries():
-    assert B.label_of(np.array([1.01, 1.0, 0.0, -1.0, -1.01]), 1.0).tolist() == ["Rising", "Stable", "Stable", "Stable", "Fading"]
-
-
-def test_backtest_runs_end_to_end_and_is_deterministic():
-    panel = synthetic_panel(n_quarters=45, n_skills=14, seed=1)
-    panel.periods = pd.period_range("2015Q3", periods=45, freq="Q").astype(str).tolist()
-    a, _ = B.run(panel)
-    b, _ = B.run(panel)
-    assert a == b
-    assert a["all_eligible"]["models"]["ridge+signals"]["signal_effect"]["vs"] == "ridge"
-    assert set(a["labels"]) == {"0.5", "1.0", "2.0"}
+def test_series_ends_at_the_last_finished_quarter():
+    import datetime as dt
+    from skill_radar.flow.gold import last_complete_quarter
+    assert last_complete_quarter(dt.date(2026, 12, 8)) == "2026Q3"     # Q4 still running
+    assert last_complete_quarter(dt.date(2026, 10, 2)) == "2026Q3"     # September just finished
+    assert last_complete_quarter(dt.date(2027, 2, 1)) == "2026Q4"

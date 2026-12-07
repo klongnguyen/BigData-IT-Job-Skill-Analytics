@@ -28,3 +28,8 @@ def add_events(fig, events, first_period=None):
 
 def n_fmt(value):
     return f"{int(value):,}".replace(",", ".")
+
+
+def qtext(period):
+    """'2027Q3' -> 'quý 3/2027' for sentences and titles."""
+    return f"quý {period[-1]}/{period[:4]}"

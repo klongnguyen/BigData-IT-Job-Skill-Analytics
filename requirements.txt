@@ -1,9 +1,5 @@
-# Skill Radar dependencies
+# Dashboard (Streamlit, also Streamlit Community Cloud): reads only skill_radar/data/gold.db
 numpy
-scipy
-scikit-learn
 pandas
-requests
 streamlit
 plotly
-pytest

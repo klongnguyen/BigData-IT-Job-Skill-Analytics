@@ -1,273 +1,226 @@
-"""Trang Dự báo & độ tin cậy: radar 1 năm tới, độ chính xác của mô hình, tín hiệu cộng đồng."""
+"""Trang Dự báo: kỹ năng và nhóm nghề nào sẽ lên, đứng yên hay đi xuống trong một năm tới (Spark MLlib)."""
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
-from skill_radar.models import LABELS as MODEL_LABELS
-from skill_radar.ui import interact, theme
-from skill_radar.ui.pages import profile
-from skill_radar.ui.common import qdate
+from skill_radar.ui import theme
+from skill_radar.ui.common import qdate, qtext
 
-LABEL_ORDER = ["Fading", "Stable", "Rising"]
-MIN_SIGNAL_SKILLS = 8
-SIGNAL_VI = {"npm_dl": "Lượt tải npm", "se_share": "Câu hỏi Stack Overflow", "gh_share": "Pull request GitHub"}
-MAIN_MODELS = ["naive_last", "ses", "damped", "gbm", "gbm+signals"]
+LABELS = ["Fading", "Stable", "Rising"]
 
 
 def label_of(delta_pp, band):
+    delta_pp = np.asarray(delta_pp, dtype=float)
     return np.where(delta_pp > band, "Rising", np.where(delta_pp < -band, "Fading", "Stable"))
 
 
-def confusion(cells, model, band):
-    """Row-normalised confusion matrix of the 4-quarter direction label, plus counts."""
-    t = cells[(cells.model == model) & (cells.h == 4)]
-    obs = label_of((t.actual - t.base4) * 100, band)
-    pred = label_of((t.pred - t.base4) * 100, band)
-    counts = pd.crosstab(pd.Categorical(obs, LABEL_ORDER), pd.Categorical(pred, LABEL_ORDER), dropna=False)
-    return counts
+def direction_metrics(table, column, band):
+    """Precision, Recall, F1 per direction label plus macro, weighted and accuracy.
+
+    table needs base, target_share and the prediction column; column=None scores the baseline that always says Stable."""
+    obs = label_of((table.target_share - table.base) * 100, band)
+    pred = np.full(len(obs), "Stable") if column is None else label_of((table[column] - table.base) * 100, band)
+    rows = []
+    for lab in LABELS:
+        tp = int(np.sum((obs == lab) & (pred == lab)))
+        n_pred, n_obs = int(np.sum(pred == lab)), int(np.sum(obs == lab))
+        p = tp / n_pred if n_pred else 0.0
+        r = tp / n_obs if n_obs else 0.0
+        rows.append({"label": lab, "label_vi": theme.DIRECTION_VI[lab], "precision": p, "recall": r,
+                     "f1": 2 * p * r / (p + r) if p + r else 0.0, "support": n_obs})
+    per_class = pd.DataFrame(rows)
+    w = per_class.support / max(per_class.support.sum(), 1)
+    summary = {"macro_precision": float(per_class.precision.mean()), "macro_recall": float(per_class.recall.mean()),
+               "macro_f1": float(per_class.f1.mean()), "weighted_precision": float((per_class.precision * w).sum()),
+               "weighted_recall": float((per_class.recall * w).sum()), "weighted_f1": float((per_class.f1 * w).sum()),
+               "accuracy": float(np.mean(obs == pred)) if len(obs) else 0.0, "n": int(len(obs))}
+    return per_class, summary
 
 
-def _radar(g):
-    series = g["radar_series"].assign(label_vi=lambda d: d.direction.map(theme.DIRECTION_VI), category_vi=lambda d: d.category.map(theme.CATEGORY_VI))
-    cats = [c for c in theme.CATEGORY_ORDER if c in set(series.category)]
-    pick = st.multiselect("Nhóm kỹ năng", cats, default=cats, format_func=theme.CATEGORY_VI.get, key="fc_cats")
-    frame = series[series.category.isin(pick) & series.eligible]
-    counts = frame.direction.value_counts()
+def _colors():
     t = theme.tokens()
-    color = {"Rising": t["up"], "Stable": t["flat"], "Fading": t["down"]}
+    return {"Rising": t["up"], "Stable": t["flat"], "Fading": t["down"]}
+
+
+def _history_with_forecast(fig, hist, row, color, row_i=None, col_i=None, show_legend=False):
+    """Quarterly history (4-quarter mean), then a dashed step to the forecast point with its 80% range."""
+    kw = {"row": row_i, "col": col_i} if row_i else {}
+    smooth = hist.posts.rolling(4, min_periods=4).sum() / hist.total.rolling(4, min_periods=4).sum()
+    x_hist = qdate(hist.period)
+    x_fc = qdate([row.target_period])[0]
+    fig.add_trace(go.Scatter(x=x_hist, y=smooth * 100, mode="lines", name="Thực tế (TB 4 quý)", showlegend=show_legend,
+                             line={"color": color, "width": 2.5}, hovertemplate="%{x|%Y}: %{y:.1f}%<extra></extra>"), **kw)
+    fig.add_trace(go.Scatter(x=[x_hist[-1], x_fc], y=[row.base * 100, row.forecast_share * 100], mode="lines+markers", name="Dự báo",
+                             showlegend=show_legend, line={"color": theme.tokens()["text"], "width": 2, "dash": "dash"},
+                             marker={"size": [0, 9], "color": theme.tokens()["text"]},
+                             error_y={"type": "data", "symmetric": False, "array": [0, (row.hi - row.forecast_share) * 100],
+                                      "arrayminus": [0, (row.forecast_share - row.lo) * 100], "color": theme.tokens()["muted"], "thickness": 2, "width": 6},
+                             hovertemplate="Dự báo %{y:.1f}%<extra></extra>"), **kw)
+
+
+def _skills(g):
+    info, fc, dq = g["info"], g["forecast"], g["demand_quarter"]
+    fc = fc[(fc.kind == "skill") & fc.eligible].copy()
+    counts = fc.direction.value_counts()
     cols = st.columns(3)
     for col, key in zip(cols, ["Rising", "Stable", "Fading"]):
-        col.metric(theme.DIRECTION_VI[key], int(counts.get(key, 0)), border=True)
-    shown = frame.assign(a=frame.delta_pp_4q.abs()).nlargest(16, "a").sort_values("delta_pp_4q")
-    fig = go.Figure(go.Bar(x=shown.delta_pp_4q, y=shown.label, orientation="h", marker_color=[color[d] for d in shown.direction],
-                           hovertemplate="<b>%{y}</b><br>Thay đổi dự báo: %{x:+.2f} điểm %<extra></extra>"))
-    fig.add_vline(x=1.0, line_dash="dot", line_color=t["muted"])
-    fig.add_vline(x=-1.0, line_dash="dot", line_color=t["muted"])
-    theme.style(fig, height=470, legend=False, xtitle="Thay đổi dự báo sau 4 quý so với trung bình năm vừa qua (điểm %)")
+        col.metric(f"Kỹ năng {theme.DIRECTION_VI[key].lower()}", int(counts.get(key, 0)), border=True,
+                   help=f"Thay đổi dự báo vượt ±{theme.vn(info['band_pp'], 1)} điểm % so với trung bình năm qua" if key != "Stable" else "Thay đổi trong khoảng ±1 điểm %")
+    shown = fc.assign(a=fc.delta_pp.abs()).nlargest(20, "a").sort_values("delta_pp")
+    t = theme.tokens()
+    fig = go.Figure(go.Bar(x=shown.delta_pp, y=shown.label, orientation="h", marker_color=[_colors()[d] for d in shown.direction],
+                           customdata=np.column_stack([shown.base * 100, shown.forecast_share * 100]),
+                           hovertemplate="<b>%{y}</b><br>Năm qua %{customdata[0]:.1f}% → dự báo %{customdata[1]:.1f}% số tin<br>%{x:+.2f} điểm %<extra></extra>"))
+    for x in (info["band_pp"], -info["band_pp"]):
+        fig.add_vline(x=x, line_dash="dot", line_color=t["muted"])
+    theme.style(fig, height=520, legend=False, xtitle="Thay đổi dự báo so với trung bình năm qua (điểm %)")
     fig.update_xaxes(showgrid=True)
     fig.update_yaxes(showgrid=False)
-    fig.update_traces(customdata=shown.skill, selected={"marker": {"opacity": 1}}, unselected={"marker": {"opacity": 0.35}})
-    theme.header("Radar 1 năm tới", "16 kỹ năng thay đổi nhiều nhất. Đường chấm là mốc ±1 điểm %. **Bấm vào một cột** để xem chi tiết.")
-    picked = interact.clickable(fig, "fc_radar", {0: list(shown.skill)})
-    if picked:
-        profile.skill_panel(g, picked, "fc")
+    theme.header(f"Kỹ năng thay đổi nhiều nhất đến {qtext(info['target_period'])}", "20 kỹ năng có thay đổi dự báo lớn nhất. Xanh là lên, đỏ là xuống, xám là ổn định. Đường chấm là mốc ±1 điểm %.")
+    theme.show(fig, "fc_skills")
+
+    options = fc.sort_values("base", ascending=False).entity.tolist()
+    skill = st.selectbox("Xem chi tiết một kỹ năng", options, format_func=g["label"].get, key="fc_skill")
+    row = fc[fc.entity == skill].iloc[0]
+    hist = dq[dq.skill == skill].sort_values("period")
+    fig = go.Figure()
+    _history_with_forecast(fig, hist, row, theme.category_color(g["category"][skill]), show_legend=True)
+    theme.style(fig, height=360, ytitle="% tin tuyển dụng")
+    fig.update_yaxes(ticksuffix="%", showgrid=True, rangemode="tozero")
+    theme.header(f"{row.label}: lịch sử và dự báo",
+                 f"Dự báo {theme.DIRECTION_VI[row.direction].lower()}, từ {theme.vn(row.base * 100, 1)}% lên {theme.vn(row.forecast_share * 100, 1)}% số tin. "
+                 f"Khoảng 80% từ {theme.vn(row.lo * 100, 1)}% đến {theme.vn(row.hi * 100, 1)}%.")
+    theme.show(fig, "fc_skill_detail")
     with st.expander("Bảng đầy đủ"):
-        table = frame.sort_values("share_last_year", ascending=False)[["label", "category_vi", "share_last_year", "forecast_4q", "delta_pp_4q", "label_vi", "peak_share", "peak_period"]]
-        table = table.rename(columns={"label": "Kỹ năng", "category_vi": "Nhóm", "share_last_year": "Tỷ lệ năm qua", "forecast_4q": "Dự báo 4 quý",
-                                      "delta_pp_4q": "Thay đổi (điểm %)", "label_vi": "Hướng", "peak_share": "Đỉnh lịch sử", "peak_period": "Quý đỉnh"})
-        for c in ("Tỷ lệ năm qua", "Dự báo 4 quý", "Đỉnh lịch sử"):
-            table[c] = (table[c] * 100).round(1)
-        table["Thay đổi (điểm %)"] = table["Thay đổi (điểm %)"].round(2)
-        st.dataframe(table, width="stretch", hide_index=True)
-        st.download_button("Tải CSV", table.to_csv(index=False).encode("utf-8-sig"), file_name="skill_radar.csv", mime="text/csv", key="dl_radar")
+        table = fc.sort_values("delta_pp", ascending=False).assign(
+            Nhóm=lambda f: f.category.map(theme.CATEGORY_VI), Hướng=lambda f: f.direction.map(theme.DIRECTION_VI),
+            **{"Năm qua (%)": lambda f: (f.base * 100).round(2), "Dự báo (%)": lambda f: (f.forecast_share * 100).round(2),
+               "Thay đổi (điểm %)": lambda f: f.delta_pp.round(2), "Khoảng 80% (%)": lambda f: [f"{a * 100:.1f} đến {b * 100:.1f}" for a, b in zip(f.lo, f.hi)]})
+        table = table.rename(columns={"label": "Kỹ năng"})[["Kỹ năng", "Nhóm", "Năm qua (%)", "Dự báo (%)", "Thay đổi (điểm %)", "Khoảng 80% (%)", "Hướng"]]
+        st.dataframe(table, hide_index=True, width="stretch")
+        st.download_button("Tải CSV", table.to_csv(index=False).encode("utf-8-sig"), file_name="du_bao_ky_nang.csv", mime="text/csv")
 
 
-def _direction(g):
-    info = g["results"]["info"]
-    cells = g["backtest_cell"]
-    model = info["direction_model"]
-    counts = confusion(cells, model, info["band_pp"])
-    pct_row = counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
-    names = [theme.DIRECTION_VI[l] for l in LABEL_ORDER]
-    text = [[f"{pct_row.iloc[i, j]:.0f}%<br>({counts.iloc[i, j]})" for j in range(3)] for i in range(3)]
-    fig = go.Figure(go.Heatmap(z=pct_row.to_numpy(), x=names, y=names, colorscale=theme.sequential_scale(), zmin=0, zmax=100, xgap=3, ygap=3,
-                               text=text, texttemplate="%{text}", textfont={"size": 14}, showscale=False,
-                               hovertemplate="Thực tế: %{y}<br>Dự đoán: %{x}<br>%{z:.0f}% các trường hợp thực tế<extra></extra>"))
-    theme.style(fig, height=380, legend=False, xtitle="Mô hình dự đoán", ytitle="Thực tế")
-    fig.update_xaxes(showgrid=False, side="top")
-    fig.update_yaxes(showgrid=False, autorange="reversed")
-    left, right = st.columns([1, 1.3])
-    with left:
-        theme.header("Ma trận nhầm lẫn của nhãn hướng", f"Mỗi hàng là hướng thực tế, chia 100% theo hướng mô hình đoán. Dự báo 4 quý, giai đoạn {info['holdout_targets']}.")
-        theme.show(fig, "fc_confusion")
-    with right:
-        labels = g["results"]["label_score"]
-        band = labels[labels.band == info["band_pp"]]
-        mods = band[band.model != "always_stable"].sort_values("macro_f1")
-        stable = float(band[band.model == "always_stable"].macro_f1.iloc[0])
-        t = theme.tokens()
-        fig = go.Figure(go.Bar(y=[MODEL_LABELS.get(m, m) for m in mods.model], x=mods.macro_f1, orientation="h",
-                               marker={"color": [t["up"] if m == model else t["flat"] for m in mods.model]},
-                               hovertemplate="<b>%{y}</b><br>macro-F1 %{x:.3f}<extra></extra>"))
-        fig.add_vline(x=stable, line_dash="dot", line_color=t["down"], annotation_text=f"Luôn đoán Ổn định: {theme.vn(stable)}", annotation_position="top left")
-        theme.style(fig, height=380, legend=False, xtitle="macro-F1 của nhãn hướng (cao hơn là tốt hơn)")
-        fig.update_xaxes(showgrid=True, range=[0, max(mods.macro_f1.max(), stable) * 1.15])
-        fig.update_yaxes(showgrid=False)
-        theme.header("Mô hình nào đoán đúng hướng?", "Cột xanh là mô hình đang dùng. Cột càng dài càng tốt.")
-        theme.show(fig, "fc_f1")
-    gain_lo, gain_hi = info["dv_gain_lo"], info["dv_gain_hi"]
-    st.markdown(f"So với việc luôn đoán Ổn định, macro-F1 hơn **{theme.pp(info['dv_gain'], 3)}** (khoảng tin cậy 95%: {theme.vn(gain_lo, 3)} đến {theme.vn(gain_hi, 3)}). "
-                + ("Khoảng này không chứa 0 nên mô hình đoán hướng tốt hơn đoán bừa." if gain_lo > 0 else "Khoảng này chứa 0 nên chưa kết luận được."))
-
-
-def _values(g):
-    info, res = g["results"]["info"], g["results"]
-    scores = res["model_score"]
-    scores = scores[scores.scope == "all_eligible"]
-    base = scores[scores.diff_pp.isna()].iloc[0]
-    cmp = scores[scores.diff_pp.notna()].sort_values("diff_pp")
-    t = theme.tokens()
-
-    def verdict(r):
-        if r.ci_hi < 0:
-            return t["up"]
-        if r.ci_lo > 0:
-            return t["down"]
-        return t["flat"]
-
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=cmp.diff_pp, y=[MODEL_LABELS.get(m, m) for m in cmp.model], mode="markers", marker={"size": 11, "color": [verdict(r) for r in cmp.itertuples()]},
-                             error_x={"type": "data", "symmetric": False, "array": cmp.ci_hi - cmp.diff_pp, "arrayminus": cmp.diff_pp - cmp.ci_lo, "color": t["muted"], "thickness": 2},
-                             hovertemplate="<b>%{y}</b><br>Chênh %{x:+.3f} điểm % so với baseline<extra></extra>"))
-    fig.add_vline(x=0, line_color=t["text2"], line_width=1)
-    theme.style(fig, height=380, legend=False, xtitle="Chênh sai số so với baseline (điểm %, âm là tốt hơn)")
-    fig.update_xaxes(showgrid=True)
-    fig.update_yaxes(showgrid=False, autorange="reversed")
-    left, right = st.columns(2)
-    with left:
-        theme.header(f"Có mô hình nào hơn {MODEL_LABELS.get(base.model, base.model)}?", "Chấm là chênh lệch sai số, thanh ngang là khoảng tin cậy 95%. Xanh: tốt hơn. Đỏ: tệ hơn. Xám: chưa phân biệt được.")
-        theme.show(fig, "fc_compare")
-    with right:
-        hz = res["model_horizon_error"]
-        hz = hz[(hz.scope == "all_eligible") & hz.model.isin(MAIN_MODELS)]
-        fig = go.Figure()
-        for i, m in enumerate(MAIN_MODELS):
-            sub = hz[hz.model == m].sort_values("h")
-            fig.add_trace(go.Scatter(x=[f"{h} quý" for h in sub.h], y=sub.mae_pp, mode="lines+markers", name=MODEL_LABELS.get(m, m),
-                                     line={"color": theme.series_colors()[i], "width": 2.5}, marker={"size": 7}, hovertemplate="%{y:.3f}<extra>" + MODEL_LABELS.get(m, m) + "</extra>"))
-        theme.style(fig, height=380, hover="x unified", ytitle="Sai số tuyệt đối TB (điểm %)", xtitle="Dự báo trước")
-        fig.update_yaxes(rangemode="tozero")
-        theme.header("Sai số tăng theo thời gian dự báo", "Dự báo càng xa càng khó nên sai số tăng ở mọi mô hình.")
-        theme.show(fig, "fc_horizon")
-
-    cells = g["backtest_cell"]
-    c1, c2 = st.columns([1, 3])
-    model = c1.selectbox("Mô hình", [m for m in MAIN_MODELS if m in set(cells.model)], index=2 if "damped" in set(cells.model) else 0,
-                         format_func=lambda m: MODEL_LABELS.get(m, m), key="fc_scatter_model")
-    h = c1.selectbox("Dự báo trước", [1, 2, 3, 4], index=3, format_func=lambda x: f"{x} quý", key="fc_scatter_h")
-    sub = cells[(cells.model == model) & (cells.h == h)]
-    lim = float(max(sub.pred.max(), sub.actual.max()) * 100 * 1.05)
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=[0, lim], y=[0, lim], mode="lines", line={"color": t["muted"], "dash": "dot", "width": 1.5}, hoverinfo="skip", showlegend=False))
-    fig.add_trace(go.Scatter(x=sub.pred * 100, y=sub.actual * 100, mode="markers", marker={"size": 7, "color": theme.series_colors()[0], "opacity": 0.55, "line": {"width": 0}},
-                             customdata=np.column_stack([sub.skill.map(g["label"]), sub.target_period]),
-                             hovertemplate="<b>%{customdata[0]}</b> · %{customdata[1]}<br>Dự đoán %{x:.1f}% · Thực tế %{y:.1f}%<extra></extra>", showlegend=False))
-    theme.style(fig, height=430, legend=False, xtitle="Dự đoán (% tin)", ytitle="Thực tế (% tin)")
-    fig.update_xaxes(range=[0, lim], showgrid=True)
-    fig.update_yaxes(range=[0, lim])
-    mae = float((sub.pred - sub.actual).abs().mean() * 100)
-    with c2:
-        theme.header("Dự đoán so với thực tế (giai đoạn kiểm tra)", f"Mỗi chấm là một kỹ năng trong một quý. Càng gần đường chéo càng đúng. Sai số trung bình {theme.vn(mae, 2)} điểm %.")
-        theme.show(fig, "fc_scatter")
-    st.markdown(f"Khoảng dự báo 80% chứa đúng giá trị thực **{theme.pct(info['interval_coverage_80'], 1)}** số lần, nên độ rộng khoảng là hợp lý.")
-
-
-def _signals(g):
-    res, info = g["results"], g["results"]["info"]
-    eff = res["model_score"]
-    eff = eff[(eff.scope == "all_eligible") & (eff.model == "gbm+signals")].iloc[0]
-    st.markdown(f"Thêm tín hiệu cộng đồng vào mô hình làm sai số đổi **{theme.pp(eff.signal_diff_pp, 3)}** điểm % (khoảng tin cậy 95%: {theme.vn(eff.signal_ci_lo, 3)} đến {theme.vn(eff.signal_ci_hi, 3)}). "
-                + ("Khoảng này chứa 0 nên **chưa thấy cải thiện**." if eff.signal_ci_lo <= 0 <= eff.signal_ci_hi else "Khoảng này không chứa 0."))
-    lead, lags = res["leadlag_signal"], res["leadlag"]
-    for r in lead.itertuples():
-        name = SIGNAL_VI.get(r.signal, r.signal)
-        if not r.has_lags or r.n_skills < MIN_SIGNAL_SKILLS:
-            st.caption(f"{name}: mới có {r.n_skills} kỹ năng, cần ít nhất {MIN_SIGNAL_SKILLS} mới kết luận được.")
-            continue
-        sub = lags[lags.signal == r.signal].sort_values("lag")
-        fig = go.Figure(go.Scatter(x=sub.lag, y=sub.mean_corr, mode="lines+markers", line={"color": theme.series_colors()[0], "width": 2.5}, marker={"size": 8},
-                                   error_y={"type": "data", "symmetric": False, "array": sub.ci_hi - sub.mean_corr, "arrayminus": sub.mean_corr - sub.ci_lo, "color": theme.tokens()["muted"]},
-                                   hovertemplate="Tín hiệu đi trước %{x} quý<br>Tương quan TB %{y:.3f}<extra></extra>"))
-        fig.add_hline(y=0, line_color=theme.tokens()["text2"], line_width=1)
-        theme.style(fig, height=300, legend=False, xtitle="Độ trễ: tín hiệu đi trước k quý", ytitle="Tương quan TB")
-        fig.update_xaxes(dtick=1)
-        left, right = st.columns(2)
-        with left:
-            theme.header(f"{name}: có đi trước nhu cầu không?", f"Tương quan trung bình của {r.n_skills} kỹ năng. Nếu thanh sai số chứa 0 thì chưa có bằng chứng.")
-            theme.show(fig, f"fc_lag_{r.signal}")
-        with right:
-            per = res["leadlag_skill"]
-            per = per[per.signal == r.signal].pivot(index="skill", columns="lag", values="corr")
-            fig = go.Figure(go.Heatmap(z=per.to_numpy(), x=[str(c) for c in per.columns], y=[g["label"][s] for s in per.index], colorscale=theme.diverging_scale(), zmid=0, zmin=-1, zmax=1,
-                                       xgap=2, ygap=2, colorbar={"title": {"text": "r"}, "thickness": 10}, hovertemplate="<b>%{y}</b> · độ trễ %{x}<br>r = %{z:.2f}<extra></extra>"))
-            theme.style(fig, height=300, legend=False, xtitle="Độ trễ (quý)")
-            fig.update_yaxes(autorange="reversed", showgrid=False)
-            fig.update_xaxes(showgrid=False)
-            theme.header("Từng kỹ năng", "Xanh: cùng chiều. Đỏ: ngược chiều. Rõ nhất là cùng thời điểm, chưa thấy đi trước.")
-            theme.show(fig, f"fc_lagskill_{r.signal}")
-    sig = g["signal_quarter"]
-    with_npm = sorted(sig.dropna(subset=["npm_dl"]).skill.unique()) if "npm_dl" in sig else []
-    if with_npm:
-        skill = st.selectbox("Đối chiếu nhu cầu tuyển dụng với lượt tải npm", with_npm, format_func=g["label"].get, key="fc_overlay")
-        s = sig[sig.skill == skill].dropna(subset=["npm_dl"]).sort_values("period")
-        h = g["radar_history"]
-        h = h[(h.skill == skill) & h.period.isin(s.period)].sort_values("period")
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=qdate(h.period), y=h.share / h.share.max() * 100, mode="lines", name="Nhu cầu tuyển dụng (HN)", line={"color": theme.series_colors()[0], "width": 2.5}))
-        fig.add_trace(go.Scatter(x=qdate(s.period), y=s.npm_dl / s.npm_dl.max() * 100, mode="lines", name="Lượt tải npm", line={"color": theme.series_colors()[1], "width": 2.5}))
-        theme.style(fig, height=340, hover="x unified", ytitle="Chỉ số (đỉnh = 100)")
-        theme.time_range(fig)
-        theme.header(f"{g['label'][skill]}: tuyển dụng và lượt tải npm", "Cả hai quy về đỉnh = 100 để so cùng một trục.")
-        theme.show(fig, "fc_overlay_chart")
-    st.caption(f"Hiện chưa có bằng chứng cộng đồng đi trước tuyển dụng. Stack Overflow mới có {info.get('signal_skills_se_share', 0)} kỹ năng và GitHub chưa thu thập, nên chưa thể kết luận chắc chắn.")
-
-
-def _categories(g):
-    from plotly.subplots import make_subplots
-    info, hist, path, summary = g["category_info"], g["category_history"], g["category_path"], g["category_forecast"]
-    cats = [c for c in theme.CATEGORY_ORDER if c in set(summary.category)]
-    t = theme.tokens()
+def _groups(g):
+    info, fc, cq = g["info"], g["forecast"], g["category_quarter"]
+    fc = fc[fc.kind == "group"].assign(category=lambda f: f.entity.str.replace("group:", "", regex=False))
+    cats = [c for c in theme.CATEGORY_ORDER if c in set(fc.category)]
     cols = 4
     rows = -(-len(cats) // cols)
-    fig = make_subplots(rows=rows, cols=cols, subplot_titles=[theme.CATEGORY_VI[c] for c in cats], horizontal_spacing=0.06, vertical_spacing=0.16)
+    titles = []
+    for c in cats:
+        r = fc[fc.category == c].iloc[0]
+        titles.append(f"{theme.CATEGORY_VI[c]}: {theme.DIRECTION_VI[r.direction].lower()}")
+    fig = make_subplots(rows=rows, cols=cols, subplot_titles=titles, horizontal_spacing=0.06, vertical_spacing=0.18)
     for i, cat in enumerate(cats):
-        r, c = i // cols + 1, i % cols + 1
-        h = hist[hist.category == cat].sort_values("period").tail(16)
-        p = path[path.category == cat].sort_values("h")
-        color = theme.category_color(cat)
-        fx = qdate(p.period)
-        fig.add_trace(go.Scatter(x=fx, y=p.hi * 100, mode="lines", line={"width": 0}, hoverinfo="skip", showlegend=False), row=r, col=c)
-        fig.add_trace(go.Scatter(x=fx, y=p.lo * 100, mode="lines", line={"width": 0}, fill="tonexty", fillcolor="rgba(128,128,128,0.22)", hoverinfo="skip", showlegend=False), row=r, col=c)
-        fig.add_trace(go.Scatter(x=qdate(h.period), y=h.share * 100, mode="lines", line={"color": color, "width": 2.5}, showlegend=False,
-                                 hovertemplate="%{x|%Y}: %{y:.1f}%<extra></extra>"), row=r, col=c)
-        fig.add_trace(go.Scatter(x=[qdate([h.period.iloc[-1]])[0], *fx], y=[h.share.iloc[-1] * 100, *p.forecast * 100], mode="lines", showlegend=False,
-                                 line={"color": t["text"], "width": 2, "dash": "dash"}, hovertemplate="Dự báo %{y:.1f}%<extra></extra>"), row=r, col=c)
-    theme.style(fig, height=250 * rows + 40, legend=False, hover="x")
+        hist = cq[cq.category == cat].sort_values("period").tail(24)
+        _history_with_forecast(fig, hist, fc[fc.category == cat].iloc[0], theme.category_color(cat), i // cols + 1, i % cols + 1)
+    theme.style(fig, height=260 * rows + 40, legend=False, hover="x")
     fig.update_layout(margin={"l": 8, "r": 16, "t": 40, "b": 8})
     fig.update_yaxes(ticksuffix="%", showgrid=True)
     fig.update_xaxes(showgrid=False, tickformat="%Y", nticks=4)
-    fig.update_annotations(font={"size": 13, "color": t["text"]})
-    theme.header("Dự báo theo nhóm kỹ năng", "Đường liền là 4 năm gần nhất, nét đứt là dự báo 4 quý tới, vùng xám là khoảng 80%. Nhóm gộp nhiều kỹ năng nên ổn định hơn từng kỹ năng riêng lẻ.")
-    theme.show(fig, "fc_cat_paths")
-
-    table = summary.assign(Nhóm=summary.category.map(theme.CATEGORY_VI), Hướng=summary.direction.map(theme.DIRECTION_VI))
-    table = table.sort_values("delta_pp_4q", ascending=False)
-    table = table.assign(**{"Tỷ lệ năm qua": (table.share_last_year * 100).round(1), "Dự báo 4 quý": (table.forecast_4q * 100).round(1),
-                            "Thay đổi (điểm %)": table.delta_pp_4q.round(2)})[["Nhóm", "Tỷ lệ năm qua", "Dự báo 4 quý", "Thay đổi (điểm %)", "Hướng"]]
+    fig.update_annotations(font={"size": 13, "color": theme.tokens()["text"]})
+    theme.header(f"Dự báo 7 nhóm nghề đến {qtext(info['target_period'])}", "Đường liền là 6 năm gần nhất, nét đứt là dự báo một năm tới, vạch dọc là khoảng 80%.")
+    theme.show(fig, "fc_groups")
+    table = fc.sort_values("delta_pp", ascending=False).assign(
+        Nhóm=lambda f: f.category.map(theme.CATEGORY_VI), Hướng=lambda f: f.direction.map(theme.DIRECTION_VI),
+        **{"Năm qua (%)": lambda f: (f.base * 100).round(1), "Dự báo (%)": lambda f: (f.forecast_share * 100).round(1),
+           "Thay đổi (điểm %)": lambda f: f.delta_pp.round(2)})[["Nhóm", "Năm qua (%)", "Dự báo (%)", "Thay đổi (điểm %)", "Hướng"]]
     st.dataframe(table, hide_index=True, width="stretch")
-    st.caption(f"Tỷ lệ là % tin có nhắc ít nhất một kỹ năng của nhóm. Hướng dùng ngưỡng ±{theme.vn(info['band_pp'], 1)} điểm %. Con số dự báo chỉ là kịch bản.")
+    st.caption("Tỷ lệ là % tin tuyển dụng cần ít nhất một kỹ năng của nhóm.")
+
+
+def _reliability(g):
+    info, scores, bt = g["info"], g["model_score"], g["backtest"]
+    band = info["band_pp"]
+    main = scores.set_index("model")
+    cols = st.columns(4)
+    cols[0].metric("Macro-F1 của MLlib", theme.vn(main.loc["mllib_gbt", "macro_f1"], 3), border=True,
+                   help="Điểm đoán đúng hướng Tăng, Ổn định, Giảm, trung bình 3 nhãn. Cao hơn là tốt hơn")
+    cols[1].metric("Đoán đúng hướng", theme.pct(main.loc["mllib_gbt", "accuracy"], 0), border=True, help="Tỷ lệ dự báo đúng nhãn")
+    cols[2].metric("Mốc kiểm tra", info["holdout_origins"], border=True, help=f"Dự báo cho {qtext(info['holdout_first'])} đến {qtext(info['holdout_last'])}, chưa từng dùng khi huấn luyện")
+    cols[3].metric("Hơn đoán bừa", f"{info['gain_vs_stable']:+.2f}".replace(".", ","), border=True,
+                   help=f"Macro-F1 hơn cách luôn đoán Ổn định. Khoảng tin cậy 95%: {theme.vn(info['gain_lo'], 2)} đến {theme.vn(info['gain_hi'], 2)}")
+    t = theme.tokens()
+    order = scores.sort_values("macro_f1")
+    left, right = st.columns(2)
+    with left:
+        fig = go.Figure(go.Bar(x=order.macro_f1, y=order.name, orientation="h",
+                               marker_color=[t["up"] if m == "mllib_gbt" else t["flat"] for m in order.model],
+                               text=order.macro_f1.map(lambda v: theme.vn(v, 3)), textposition="outside",
+                               hovertemplate="<b>%{y}</b><br>Macro-F1 %{x:.3f}<extra></extra>"))
+        theme.style(fig, height=300, legend=False, xtitle="Macro-F1 trên giai đoạn kiểm tra (cao hơn là tốt hơn)")
+        fig.update_xaxes(showgrid=True, range=[0, order.macro_f1.max() * 1.25])
+        fig.update_yaxes(showgrid=False)
+        theme.header("So với cách đoán đơn giản", "Cột xanh là mô hình Spark MLlib đang dùng.")
+        theme.show(fig, "fc_scores")
+    with right:
+        sk = bt[(bt.kind == "skill") & bt.eligible]
+        obs, pred = label_of((sk.target_share - sk.base) * 100, band), label_of((sk.pred_share - sk.base) * 100, band)
+        counts = pd.crosstab(pd.Categorical(obs, LABELS), pd.Categorical(pred, LABELS), dropna=False)
+        pct = counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
+        names = [theme.DIRECTION_VI[x] for x in LABELS]
+        fig = go.Figure(go.Heatmap(z=pct.to_numpy(), x=names, y=names, colorscale=theme.sequential_scale(), zmin=0, zmax=100, xgap=3, ygap=3, showscale=False,
+                                   text=[[f"{pct.iloc[i, j]:.0f}%<br>({counts.iloc[i, j]})" for j in range(3)] for i in range(3)], texttemplate="%{text}",
+                                   hovertemplate="Thực tế %{y}, dự báo %{x}<br>%{z:.0f}% các trường hợp<extra></extra>"))
+        theme.style(fig, height=300, legend=False, xtitle="Mô hình dự báo", ytitle="Thực tế")
+        fig.update_xaxes(side="top", showgrid=False)
+        fig.update_yaxes(autorange="reversed", showgrid=False)
+        theme.header("Đoán đúng và sai ra sao", "Mỗi hàng là hướng thực tế. Ô chéo là đoán đúng.")
+        theme.show(fig, "fc_confusion")
+    left, right = st.columns(2)
+    with left:
+        per_class, summary = direction_metrics(sk, "pred_share", band)
+        theme.header("Precision, Recall, F1 theo nhãn", f"Mô hình Spark MLlib trên {summary['n']} dự báo kiểm tra.")
+        avg = pd.DataFrame([
+            {"label_vi": "Trung bình Macro", "precision": summary["macro_precision"], "recall": summary["macro_recall"], "f1": summary["macro_f1"], "support": summary["n"]},
+            {"label_vi": "Trung bình có trọng số", "precision": summary["weighted_precision"], "recall": summary["weighted_recall"], "f1": summary["weighted_f1"], "support": summary["n"]}])
+        table = pd.concat([per_class.drop(columns="label"), avg], ignore_index=True).round(3)
+        st.dataframe(table.rename(columns={"label_vi": "Nhãn", "precision": "Precision", "recall": "Recall", "f1": "F1-score", "support": "Số mẫu"}),
+                     hide_index=True, width="stretch")
+    with right:
+        rows = []
+        for name, column in [("Spark MLlib GBT (đang dùng)", "pred_share"), ("Giữ nguyên quý cuối", "naive_share"), ("Luôn đoán Ổn định", None)]:
+            _, s_ = direction_metrics(sk, column, band)
+            rows.append({"Mô hình": name, "Precision": s_["macro_precision"], "Recall": s_["macro_recall"], "Macro-F1": s_["macro_f1"],
+                         "Accuracy": s_["accuracy"], "Số mẫu": s_["n"]})
+        theme.header("So sánh giữa các mô hình", "Trung bình Macro trên cùng các dự báo kiểm tra.")
+        st.dataframe(pd.DataFrame(rows).round(3), hide_index=True, width="stretch")
+    left, right = st.columns(2)
+    with left:
+        imp = g["importance"].sort_values("importance").tail(10)
+        fig = go.Figure(go.Bar(x=imp.importance, y=imp.feature, orientation="h", marker_color=theme.series_colors()[0],
+                               hovertemplate="<b>%{y}</b><br>%{x:.3f}<extra></extra>"))
+        theme.style(fig, height=340, legend=False, xtitle="Độ quan trọng")
+        fig.update_xaxes(showgrid=True)
+        fig.update_yaxes(showgrid=False)
+        theme.header("Mô hình dựa vào đâu", "10 yếu tố mô hình dựa vào nhiều nhất khi dự báo.")
+        theme.show(fig, "fc_importance")
+    with right:
+        sel = g["model_selection"].assign(**{"Tín hiệu cộng đồng": lambda f: np.where(f.signals.astype(bool), "Có", "Không"),
+                                             "Được chọn": lambda f: np.where(f.chosen.astype(bool), "✓", "")})
+        sel = sel.rename(columns={"depth": "Độ sâu cây", "macro_f1": "Macro-F1", "mae_pp": "Sai số (điểm %)"})
+        theme.header("Chọn cấu hình", f"Thử trên {info['selection_origins']} mốc có kết quả đến {qtext(info['selection_end'])}, trước giai đoạn kiểm tra.")
+        st.dataframe(sel[["Độ sâu cây", "Tín hiệu cộng đồng", "Macro-F1", "Sai số (điểm %)", "Được chọn"]], hide_index=True, width="stretch")
+        st.caption(("Thêm tín hiệu GitHub, npm, Stack Overflow giúp mô hình đoán tốt hơn trên giai đoạn chọn." if info["use_signals"]
+                    else "Tín hiệu GitHub, npm, Stack Overflow không giúp mô hình đoán tốt hơn trên giai đoạn chọn, nên mô hình chỉ dùng lịch sử tuyển dụng."))
+    with st.expander("Cách mô hình được kiểm chứng"):
+        st.markdown(
+            f"- Mục tiêu: tỷ lệ tin nhắc tới kỹ năng sau {info['horizon']} quý, so với trung bình năm vừa qua. Thay đổi vượt ±{theme.vn(band, 1)} điểm % là Tăng hoặc Giảm.\n"
+            f"- Mô hình: Gradient Boosted Trees của Spark MLlib, {info['gbt_iter']} cây, độ sâu {info['depth']}, huấn luyện trên {info['train_rows']:,} dòng của bảng đặc trưng.\n".replace(",", ".")
+            + f"- Tại mỗi mốc, mô hình chỉ học từ những gì đã biết tại mốc đó. Cấu hình chọn bằng dữ liệu đến {qtext(info['selection_end'])}, sau đó chấm một lần trên {info['holdout_origins']} mốc tiếp theo.\n"
+            f"- Chỉ chấm {info['eligible_skills']} kỹ năng chiếm từ 1% số tin trở lên. Với 7 nhóm nghề, macro-F1 là {theme.vn(info['group_macro_f1'], 3)}.\n"
+            "- Dữ liệu là tin tuyển dụng Hacker News, thiên về công ty công nghệ ở Mỹ, không đại diện cho mọi thị trường.")
 
 
 def render(g):
-    tabs = st.tabs(["Radar 1 năm tới", "Theo nhóm kỹ năng", "Độ chính xác của hướng", "Độ chính xác của số liệu", "Tín hiệu cộng đồng"])
+    tabs = st.tabs(["Kỹ năng", "Nhóm nghề", "Độ tin cậy"])
     with tabs[0]:
-        _radar(g)
+        _skills(g)
     with tabs[1]:
-        _categories(g)
+        _groups(g)
     with tabs[2]:
-        _direction(g)
-    with tabs[3]:
-        _values(g)
-    with tabs[4]:
-        _signals(g)
-    with st.expander("Dữ liệu và giới hạn"):
-        f, info = g["facts"], g["results"]["info"]
-        st.markdown(f"Nguồn: {info['evidence_source']}, {info['n_quarters']} quý ({info['first_quarter']} đến {info['last_quarter']}), "
-                    f"**{f['postings']:,}** tin, {info['skills_total']} kỹ năng.".replace(",", "."))
-        st.markdown("- Hacker News thiên về startup và công ty công nghệ ở Mỹ, không đại diện cho cả thị trường, nhất là Việt Nam.\n"
-                    "- Kỹ năng nhận diện bằng từ khóa, nên được nhắc tới chưa chắc là đang tuyển.\n"
-                    "- Một công ty có thể đăng lại mỗi tháng.\n"
-                    "- Số liệu remote, lương, cấp bậc lấy bằng regex, chưa đối chiếu thủ công.\n"
-                    f"- Mô hình chọn bằng dữ liệu đến {info['selection_end']}, rồi chấm một lần trên {info['holdout_targets']}.")
+        _reliability(g)

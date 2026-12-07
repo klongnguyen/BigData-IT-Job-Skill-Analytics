@@ -1,0 +1,36 @@
+# Cụm HDFS một máy cho Skill Radar (Apache Hadoop 3.3.6): 1 NameNode + 1 DataNode, hệ số nhân bản 1.
+# Dữ liệu HDFS nằm trên ổ D (skill_radar/data/hdfs), không chiếm ổ C của Docker.
+#   Bật:  docker compose -f infra/docker-compose.yml up -d
+#   Xem:  http://localhost:9870  (giao diện NameNode)
+# Spark trên máy đọc/ghi qua hdfs://localhost:9000. DataNode tự giới thiệu là "localhost" để máy ngoài Docker
+# kết nối được tới cổng 9866.
+services:
+  namenode:
+    image: apache/hadoop:3.3.6
+    container_name: sr-namenode
+    hostname: namenode
+    user: root
+    command: ["/bin/bash", "-c", "[ -d /hdfs/name/current ] || hdfs namenode -format -force -nonInteractive; hdfs namenode"]
+    ports: ["9870:9870", "9000:9000"]
+    environment:
+      CORE-SITE.XML_fs.defaultFS: hdfs://namenode:9000
+      HDFS-SITE.XML_dfs.namenode.name.dir: /hdfs/name
+      HDFS-SITE.XML_dfs.replication: "1"
+      HDFS-SITE.XML_dfs.namenode.rpc-bind-host: 0.0.0.0
+      HDFS-SITE.XML_dfs.permissions.enabled: "false"
+    volumes: ["../skill_radar/data/hdfs/name:/hdfs/name"]
+  datanode:
+    image: apache/hadoop:3.3.6
+    container_name: sr-datanode
+    hostname: datanode
+    user: root
+    command: ["hdfs", "datanode"]
+    depends_on: [namenode]
+    ports: ["9864:9864", "9866:9866"]
+    environment:
+      CORE-SITE.XML_fs.defaultFS: hdfs://namenode:9000
+      HDFS-SITE.XML_dfs.datanode.data.dir: /hdfs/data
+      HDFS-SITE.XML_dfs.replication: "1"
+      HDFS-SITE.XML_dfs.datanode.hostname: localhost
+      HDFS-SITE.XML_dfs.datanode.use.datanode.hostname: "true"
+    volumes: ["../skill_radar/data/hdfs/data:/hdfs/data"]

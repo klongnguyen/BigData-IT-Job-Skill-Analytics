@@ -1,0 +1,5 @@
+# Spark flow (needs Java 17 and the HDFS cluster in infra/docker-compose.yml) and tests
+-r requirements.txt
+pyspark
+requests
+pytest

@@ -1,32 +1,37 @@
-"""Cached readers for gold.db: the dashboard never touches the warehouse or any JSON file."""
+"""Cached readers for gold.db, the only file the dashboard reads (built by step 5 of the Spark flow)."""
 
-import pandas as pd
+import json
+
 import streamlit as st
 
-from skill_radar import db, store
+from skill_radar import db
 
-TABLES = ["skills", "radar_series", "radar_paths", "radar_history", "market_quarter", "skill_year",
-          "skill_pair_year", "skill_pair_window", "skill_attr_year", "skill_salary", "skill_cluster", "event",
-          "signal_quarter", "backtest_cell", "category_history", "category_forecast", "category_path", "category_score", "category_label"]
+TABLES = ["skills", "demand_quarter", "category_quarter", "skill_year", "forecast", "backtest", "model_score",
+          "model_selection", "importance", "catalog", "raw_source", "hdfs_layer", "pipeline_run"]
 
 
 def is_ready():
-    return db.GOLD.is_file() and db.GOLD.stat().st_size > 0
+    if not (db.GOLD.is_file() and db.GOLD.stat().st_size > 0):
+        return False
+    with db.session(db.GOLD, readonly=True) as conn:
+        return all(db.has_table(conn, t) for t in ("forecast", "pipeline_run", "facts"))
 
 
-@st.cache_data(show_spinner="Đang đọc cơ sở dữ liệu…")
+@st.cache_data(show_spinner="Đang đọc dữ liệu…")
 def _load(stamp):
     with db.session(db.GOLD, readonly=True) as conn:
-        data = {name: db.read_sql(conn, f"SELECT * FROM {name}") for name in TABLES}
-        data["facts"] = store.typed_info(db.kv_read(conn, "gold_fact"))
-        data["results"] = store.load_results(conn)
-        data["category_info"] = store.typed_info(db.kv_read(conn, "category_info"))
-    skills = data["skills"]
-    data["label"] = skills.set_index("skill").label.to_dict()
-    data["category"] = skills.set_index("skill").category.to_dict()
-    for name in ("radar_history", "skill_year"):
-        data[name] = data[name].assign(label=data[name].skill.map(data["label"]), category=data[name].skill.map(data["category"]))
-    return data
+        g = {name: db.read_sql(conn, f"SELECT * FROM {name}") for name in TABLES}
+        g["facts"] = db.kv_read(conn, "facts")
+        g["info"] = {k: json.loads(v) for k, v in db.kv_read(conn, "model_info").items()}
+    skills = g["skills"]
+    g["label"] = skills.set_index("skill").label.to_dict()
+    g["category"] = skills.set_index("skill").category.to_dict()
+    dq = g["demand_quarter"]
+    g["demand_quarter"] = dq.assign(label=dq.skill.map(g["label"]), category=dq.skill.map(g["category"]))
+    for name in ("forecast", "backtest"):
+        f = g[name]
+        g[name] = f.assign(eligible=f.eligible.astype(bool), label=[g["label"].get(e, e) for e in f.entity])
+    return g
 
 
 def load():
@@ -34,13 +39,11 @@ def load():
 
 
 @st.cache_data(show_spinner=False)
-def _postings(stamp):
+def _preview(stamp, i):
     with db.session(db.GOLD, readonly=True) as conn:
-        posting = db.read_sql(conn, "SELECT pid, quarter, year, is_remote, has_salary, is_senior, is_onsite, region, author_id FROM posting ORDER BY pid")
-        skills = db.read_sql(conn, "SELECT pid, skill FROM posting_skill")
-    return posting, skills
+        return db.read_sql(conn, f"SELECT * FROM preview_{int(i)}")
 
 
-def postings():
-    """Postings and their skills (used by the Skill Navigator only)."""
-    return _postings(db.GOLD.stat().st_mtime)
+def preview(i):
+    """50 sample rows of one collected dataset (taken from HDFS by step 5)."""
+    return _preview(db.GOLD.stat().st_mtime, i)

@@ -73,3 +73,6 @@ data/gold/jobscope/runs/
 # Skill Radar: raw downloads and the warehouse DB (raw + text-bearing silver) stay local; gold.db (small) is tracked
 skill_radar/data/raw/
 skill_radar/data/warehouse.db
+skill_radar/data/lake/
+skill_radar/data/spark_tmp/
+skill_radar/data/hdfs/
